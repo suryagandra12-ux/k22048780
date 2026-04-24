@@ -1,0 +1,486 @@
+%% =========================================================
+% CASE A: SMART HOME ENERGY MANAGEMENT
+% PV + Battery + Grid + EV Extension
+% Baseline rule-based policy vs Optimised tariff-aware policy
+%% =========================================================
+
+%% FILE PATHS
+smartFile = 'Individual CW datasets/caseA_smart_home_30min_summer.csv';
+evFile    = 'Individual CW datasets/caseA_ev_events.csv';
+
+data = readtable(smartFile);
+ev = readtable(evFile);
+
+time = datetime(data.timestamp);
+
+pv = data.pv_kw;
+base_load = data.base_load_kw;
+import_price = data.import_tariff_gbp_per_kwh;
+export_price = data.export_price_gbp_per_kwh;
+
+n = length(pv);
+dt = 0.5;
+
+%% BATTERY PARAMETERS
+Emax = 5;          % kWh
+Pch_max = 2.5;     % kW
+Pdis_max = 2.5;    % kW
+eta_ch = 0.95;
+eta_dis = 0.95;
+SOC0 = 0.5 * Emax;
+
+%% BUILD EV LOAD PROFILE
+ev_load = zeros(n,1);
+
+for i = 1:height(ev)
+
+    t_arr = datetime(ev.arrival_time(i));
+    t_dep = datetime(ev.departure_time(i));
+
+    idx = find(time >= t_arr & time < t_dep);
+
+    if isempty(idx)
+        continue
+    end
+
+    Ereq = ev.required_energy_kwh(i);
+    PmaxEV = ev.max_charge_power_kw(i);
+
+    possible_energy = length(idx) * PmaxEV * dt;
+    target_energy = min(Ereq, possible_energy);
+
+    remaining = target_energy;
+
+    for j = idx'
+        if remaining <= 0
+            break
+        end
+
+        p = min(PmaxEV, remaining/dt);
+        ev_load(j) = ev_load(j) + p;
+        remaining = remaining - p*dt;
+    end
+end
+
+%% SCENARIOS
+scenarioNames = ["Base Case"; "EV Extension"];
+loadProfiles = [base_load, base_load + ev_load];
+
+baselineCost = zeros(2,1);
+optimisedCost = zeros(2,1);
+costSaving = zeros(2,1);
+costSavingPercent = zeros(2,1);
+
+baselineGridImport = zeros(2,1);
+optimisedGridImport = zeros(2,1);
+
+baselineGridExport = zeros(2,1);
+optimisedGridExport = zeros(2,1);
+
+baselineBattCharge = zeros(2,1);
+optimisedBattCharge = zeros(2,1);
+
+baselineBattDischarge = zeros(2,1);
+optimisedBattDischarge = zeros(2,1);
+
+baselineFinalSOC = zeros(2,1);
+optimisedFinalSOC = zeros(2,1);
+
+baselinePeakImport = zeros(2,1);
+optimisedPeakImport = zeros(2,1);
+
+allResults = struct();
+
+%% RUN MODELS
+for s = 1:2
+
+    load_total = loadProfiles(:,s);
+
+    %% =====================================================
+    % BASELINE SELF-CONSUMPTION POLICY
+    %% =====================================================
+
+    SOC_base = zeros(n+1,1);
+    SOC_base(1) = SOC0;
+
+    grid_imp_base = zeros(n,1);
+    grid_exp_base = zeros(n,1);
+    p_ch_base = zeros(n,1);
+    p_dis_base = zeros(n,1);
+
+    for t = 1:n
+
+        soc = SOC_base(t);
+        demand = load_total(t);
+        pv_now = pv(t);
+
+        max_ch = min(Pch_max, (Emax - soc)/(eta_ch*dt));
+        max_dis = min(Pdis_max, soc*eta_dis/dt);
+
+        % PV first serves the load
+        pv_to_load = min(pv_now, demand);
+        remaining_load = demand - pv_to_load;
+        pv_surplus = pv_now - pv_to_load;
+
+        % Excess PV charges battery
+        ch = min(pv_surplus, max_ch);
+        p_ch_base(t) = ch;
+        pv_surplus = pv_surplus - ch;
+
+        % Remaining PV is exported
+        grid_exp_base(t) = max(pv_surplus,0);
+
+        % Battery discharges to meet remaining demand
+        dis = min(remaining_load, max_dis);
+        p_dis_base(t) = dis;
+        remaining_load = remaining_load - dis;
+
+        % Remaining demand is imported
+        grid_imp_base(t) = max(remaining_load,0);
+
+        % End SOC condition: avoid ending with artificially empty battery
+        if t == n
+            predictedSOC = soc + eta_ch*p_ch_base(t)*dt - (p_dis_base(t)*dt)/eta_dis;
+
+            if predictedSOC < SOC0
+                extraNeeded = SOC0 - predictedSOC;
+                spareChargePower = max_ch - p_ch_base(t);
+                extraGridCharge = min(spareChargePower, extraNeeded/(eta_ch*dt));
+
+                if extraGridCharge > 0
+                    p_ch_base(t) = p_ch_base(t) + extraGridCharge;
+                    grid_imp_base(t) = grid_imp_base(t) + extraGridCharge;
+                end
+            end
+        end
+
+        SOC_base(t+1) = soc + eta_ch*p_ch_base(t)*dt - (p_dis_base(t)*dt)/eta_dis;
+        SOC_base(t+1) = max(0,min(Emax,SOC_base(t+1)));
+
+    end
+
+    true_cost_base = sum(grid_imp_base .* import_price)*dt ...
+                   - sum(grid_exp_base .* export_price)*dt;
+
+    %% =====================================================
+    % OPTIMISED TARIFF-AWARE POLICY USING LINPROG
+    %% =====================================================
+
+    % Decision variables:
+    % x = [grid_import; grid_export; battery_charge; battery_discharge; SOC_end]
+    % each block has n variables, so total variables = 5n
+
+    Nvar = 5*n;
+
+    idx_imp = 1:n;
+    idx_exp = n+1:2*n;
+    idx_ch  = 2*n+1:3*n;
+    idx_dis = 3*n+1:4*n;
+    idx_soc = 4*n+1:5*n;
+
+    % Objective function:
+    % Main objective = minimise electricity cost.
+    % A very small cycling penalty is added to discourage pointless charge/discharge cycling.
+    f = zeros(Nvar,1);
+
+    f(idx_imp) = import_price * dt;
+    f(idx_exp) = -export_price * dt;
+
+    small_cycle_penalty = 1e-5;
+    f(idx_ch)  = small_cycle_penalty * dt;
+    f(idx_dis) = small_cycle_penalty * dt;
+
+    % Equality constraints
+    Aeq = spalloc(2*n, Nvar, 8*n);
+    beq = zeros(2*n,1);
+
+    % Energy balance:
+    % PV + grid_import + discharge = load + export + charge
+    for t = 1:n
+        row = t;
+
+        Aeq(row, idx_imp(t)) = 1;
+        Aeq(row, idx_exp(t)) = -1;
+        Aeq(row, idx_ch(t))  = -1;
+        Aeq(row, idx_dis(t)) = 1;
+
+        beq(row) = load_total(t) - pv(t);
+    end
+
+    % SOC dynamics:
+    % SOC_t = SOC_previous + eta_ch*charge*dt - discharge*dt/eta_dis
+    for t = 1:n
+        row = n + t;
+
+        Aeq(row, idx_soc(t)) = 1;
+        Aeq(row, idx_ch(t)) = -eta_ch * dt;
+        Aeq(row, idx_dis(t)) = dt / eta_dis;
+
+        if t == 1
+            beq(row) = SOC0;
+        else
+            Aeq(row, idx_soc(t-1)) = -1;
+            beq(row) = 0;
+        end
+    end
+
+    % End-of-horizon condition:
+    % SOC_end >= SOC0
+    A = sparse(1,Nvar);
+    A(1,idx_soc(end)) = -1;
+    b = -SOC0;
+
+    % Bounds
+    lb = zeros(Nvar,1);
+    ub = inf(Nvar,1);
+
+    ub(idx_ch) = Pch_max;
+    ub(idx_dis) = Pdis_max;
+    ub(idx_soc) = Emax;
+
+    options = optimoptions('linprog','Display','none');
+
+    [x,~,exitflag] = linprog(f,A,b,Aeq,beq,lb,ub,options);
+
+    if exitflag <= 0
+        error('Optimisation failed. Check Optimization Toolbox or constraints.');
+    end
+
+    grid_imp_opt = x(idx_imp);
+    grid_exp_opt = x(idx_exp);
+    p_ch_opt = x(idx_ch);
+    p_dis_opt = x(idx_dis);
+
+    SOC_opt = zeros(n+1,1);
+    SOC_opt(1) = SOC0;
+    SOC_opt(2:end) = x(idx_soc);
+
+    true_cost_opt = sum(grid_imp_opt .* import_price)*dt ...
+                  - sum(grid_exp_opt .* export_price)*dt;
+
+    %% SAVE RESULTS
+    baselineCost(s) = true_cost_base;
+    optimisedCost(s) = true_cost_opt;
+
+    costSaving(s) = true_cost_base - true_cost_opt;
+    costSavingPercent(s) = 100 * costSaving(s) / true_cost_base;
+
+    baselineGridImport(s) = sum(grid_imp_base)*dt;
+    optimisedGridImport(s) = sum(grid_imp_opt)*dt;
+
+    baselineGridExport(s) = sum(grid_exp_base)*dt;
+    optimisedGridExport(s) = sum(grid_exp_opt)*dt;
+
+    baselineBattCharge(s) = sum(p_ch_base)*dt;
+    optimisedBattCharge(s) = sum(p_ch_opt)*dt;
+
+    baselineBattDischarge(s) = sum(p_dis_base)*dt;
+    optimisedBattDischarge(s) = sum(p_dis_opt)*dt;
+
+    baselineFinalSOC(s) = SOC_base(end);
+    optimisedFinalSOC(s) = SOC_opt(end);
+
+    baselinePeakImport(s) = max(grid_imp_base);
+    optimisedPeakImport(s) = max(grid_imp_opt);
+
+    allResults(s).SOC_base = SOC_base;
+    allResults(s).SOC_opt = SOC_opt;
+    allResults(s).grid_imp_base = grid_imp_base;
+    allResults(s).grid_imp_opt = grid_imp_opt;
+    allResults(s).grid_exp_base = grid_exp_base;
+    allResults(s).grid_exp_opt = grid_exp_opt;
+    allResults(s).p_ch_base = p_ch_base;
+    allResults(s).p_ch_opt = p_ch_opt;
+    allResults(s).p_dis_base = p_dis_base;
+    allResults(s).p_dis_opt = p_dis_opt;
+    allResults(s).load_total = load_total;
+
+end
+
+%% KPI TABLE
+KPI = table( ...
+    scenarioNames, ...
+    baselineCost, ...
+    optimisedCost, ...
+    costSaving, ...
+    costSavingPercent, ...
+    baselineGridImport, ...
+    optimisedGridImport, ...
+    baselineGridExport, ...
+    optimisedGridExport, ...
+    baselineBattCharge, ...
+    optimisedBattCharge, ...
+    baselineBattDischarge, ...
+    optimisedBattDischarge, ...
+    baselineFinalSOC, ...
+    optimisedFinalSOC, ...
+    baselinePeakImport, ...
+    optimisedPeakImport);
+
+disp('===== KPI TABLE =====')
+disp(KPI)
+
+writetable(KPI,'KPI_results.csv');
+
+%% VERIFICATION TABLE
+verificationScenario = strings(4,1);
+maxResidual = zeros(4,1);
+SOCMin = zeros(4,1);
+SOCMax = zeros(4,1);
+chargeViolations = zeros(4,1);
+dischargeViolations = zeros(4,1);
+endSOCOK = zeros(4,1);
+
+row = 1;
+
+for s = 1:2
+
+    load_total = allResults(s).load_total;
+
+    % Baseline verification
+    residual = pv + allResults(s).grid_imp_base + allResults(s).p_dis_base ...
+               - load_total - allResults(s).grid_exp_base - allResults(s).p_ch_base;
+
+    verificationScenario(row) = scenarioNames(s) + " Baseline";
+    maxResidual(row) = max(abs(residual));
+    SOCMin(row) = min(allResults(s).SOC_base);
+    SOCMax(row) = max(allResults(s).SOC_base);
+    chargeViolations(row) = sum(allResults(s).p_ch_base > Pch_max + 1e-6);
+    dischargeViolations(row) = sum(allResults(s).p_dis_base > Pdis_max + 1e-6);
+    endSOCOK(row) = allResults(s).SOC_base(end) >= SOC0 - 1e-6;
+    row = row + 1;
+
+    % Optimised verification
+    residual = pv + allResults(s).grid_imp_opt + allResults(s).p_dis_opt ...
+               - load_total - allResults(s).grid_exp_opt - allResults(s).p_ch_opt;
+
+    verificationScenario(row) = scenarioNames(s) + " Optimised";
+    maxResidual(row) = max(abs(residual));
+    SOCMin(row) = min(allResults(s).SOC_opt);
+    SOCMax(row) = max(allResults(s).SOC_opt);
+    chargeViolations(row) = sum(allResults(s).p_ch_opt > Pch_max + 1e-6);
+    dischargeViolations(row) = sum(allResults(s).p_dis_opt > Pdis_max + 1e-6);
+    endSOCOK(row) = allResults(s).SOC_opt(end) >= SOC0 - 1e-6;
+    row = row + 1;
+
+end
+
+Verification = table( ...
+    verificationScenario, ...
+    maxResidual, ...
+    SOCMin, ...
+    SOCMax, ...
+    chargeViolations, ...
+    dischargeViolations, ...
+    endSOCOK);
+
+disp('===== VERIFICATION TABLE =====')
+disp(Verification)
+
+writetable(Verification,'Verification_results.csv');
+
+%% EV VERIFICATION TABLE
+evDay = (1:height(ev))';
+requiredEnergy = zeros(height(ev),1);
+deliveredEnergy = zeros(height(ev),1);
+maxPossibleEnergy = zeros(height(ev),1);
+meetsRequirement = zeros(height(ev),1);
+
+for i = 1:height(ev)
+
+    t_arr = datetime(ev.arrival_time(i));
+    t_dep = datetime(ev.departure_time(i));
+
+    idx = find(time >= t_arr & time < t_dep);
+
+    requiredEnergy(i) = ev.required_energy_kwh(i);
+    maxPossibleEnergy(i) = length(idx) * ev.max_charge_power_kw(i) * dt;
+    deliveredEnergy(i) = sum(ev_load(idx))*dt;
+
+    feasibleTarget = min(requiredEnergy(i), maxPossibleEnergy(i));
+    meetsRequirement(i) = deliveredEnergy(i) >= feasibleTarget - 1e-6;
+
+end
+
+EV_Verification = table(evDay, requiredEnergy, maxPossibleEnergy, deliveredEnergy, meetsRequirement);
+
+disp('===== EV VERIFICATION TABLE =====')
+disp(EV_Verification)
+
+writetable(EV_Verification,'EV_Verification_results.csv');
+
+%% PLOTS
+idx_plot = 1:240;
+
+% Cost comparison
+figure;
+bar([baselineCost optimisedCost]);
+set(gca,'XTickLabel',scenarioNames);
+ylabel('Net electricity cost (£)');
+legend('Baseline','Optimised tariff-aware','Location','northwest');
+title('Cost Comparison');
+grid on;
+saveas(gcf,'Figure_Cost_Comparison.png');
+
+% SOC comparison: base case
+figure;
+plot(time(idx_plot), allResults(1).SOC_base(1:length(idx_plot)), 'LineWidth', 1.5); hold on;
+plot(time(idx_plot), allResults(1).SOC_opt(1:length(idx_plot)), 'LineWidth', 1.5);
+xlabel('Time');
+ylabel('Battery SOC (kWh)');
+legend('Baseline','Optimised tariff-aware','Location','best');
+title('SOC Comparison: Base Case');
+grid on;
+saveas(gcf,'Figure_SOC_Base.png');
+
+% Grid import comparison: base case
+figure;
+plot(time(idx_plot), allResults(1).grid_imp_base(idx_plot), 'LineWidth', 1.5); hold on;
+plot(time(idx_plot), allResults(1).grid_imp_opt(idx_plot), 'LineWidth', 1.5);
+xlabel('Time');
+ylabel('Grid import power (kW)');
+legend('Baseline','Optimised tariff-aware','Location','best');
+title('Grid Import Comparison: Base Case');
+grid on;
+saveas(gcf,'Figure_GridImport_Base.png');
+
+% SOC comparison: EV extension
+figure;
+plot(time(idx_plot), allResults(2).SOC_base(1:length(idx_plot)), 'LineWidth', 1.5); hold on;
+plot(time(idx_plot), allResults(2).SOC_opt(1:length(idx_plot)), 'LineWidth', 1.5);
+xlabel('Time');
+ylabel('Battery SOC (kWh)');
+legend('Baseline EV','Optimised EV','Location','best');
+title('SOC Comparison: EV Extension');
+grid on;
+saveas(gcf,'Figure_SOC_EV.png');
+
+% Grid import comparison: EV extension
+figure;
+plot(time(idx_plot), allResults(2).grid_imp_base(idx_plot), 'LineWidth', 1.5); hold on;
+plot(time(idx_plot), allResults(2).grid_imp_opt(idx_plot), 'LineWidth', 1.5);
+xlabel('Time');
+ylabel('Grid import power (kW)');
+legend('Baseline EV','Optimised EV','Location','best');
+title('Grid Import Comparison: EV Extension');
+grid on;
+saveas(gcf,'Figure_GridImport_EV.png');
+
+% Battery energy throughput comparison
+figure;
+bar([baselineBattCharge optimisedBattCharge baselineBattDischarge optimisedBattDischarge]);
+set(gca,'XTickLabel',scenarioNames);
+ylabel('Energy (kWh)');
+legend('Baseline charge','Optimised charge','Baseline discharge','Optimised discharge','Location','northwest');
+title('Battery Energy Throughput Comparison');
+grid on;
+saveas(gcf,'Figure_Battery_Throughput.png');
+
+%% SUMMARY PRINT
+fprintf('\n===== SUMMARY =====\n');
+fprintf('Base case cost saving: £%.2f (%.2f%%)\n', costSaving(1), costSavingPercent(1));
+fprintf('EV extension cost saving: £%.2f (%.2f%%)\n', costSaving(2), costSavingPercent(2));
+fprintf('Base case peak import: %.2f kW baseline vs %.2f kW optimised\n', baselinePeakImport(1), optimisedPeakImport(1));
+fprintf('EV case peak import: %.2f kW baseline vs %.2f kW optimised\n', baselinePeakImport(2), optimisedPeakImport(2));
+
+disp('Finished. Tables and figures saved.');    
